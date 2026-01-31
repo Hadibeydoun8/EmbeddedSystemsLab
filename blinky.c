@@ -6,246 +6,241 @@
 #include "driverlib/debug.h"
 #include "driverlib/gpio.h"
 #include "driverlib/sysctl.h"
+#include "driverlib/watchdog.h"
+
 #include "scheduler/scheduler.h"
 
 #ifdef DEBUG
-/**
- * @brief Error handler used when driverlib assertions fail.
- *
- * This function is called by the driver library when an internal
- * assertion fails. Execution halts in an infinite loop to allow
- * debugging.
- *
- * @param pcFilename Pointer to the source file name where the error occurred.
- * @param ui32Line   Line number where the error occurred.
- */
 void __error__(char *pcFilename, uint32_t ui32Line)
 {
-    while(1);
+    while (1);
 }
 #endif
 
-/** Button bit masks corresponding to GPIO pins */
-#define BUTTON1_MASK GPIO_PIN_0  /**< Push button 1 mask */
-#define BUTTON2_MASK GPIO_PIN_1  /**< Push button 2 mask */
+/* ---------------- GPIO Pins ---------------- */
+#define BUTTON1_MASK GPIO_PIN_0  // PJ0
+#define BUTTON2_MASK GPIO_PIN_1  // PJ1
 
-/**
- * @brief Logical button state derived from raw GPIO input.
- */
+#define LED_B1   GPIO_PIN_0      // PN0 - BUTTON_1 feedback
+#define LED_B2   GPIO_PIN_1      // PN1 - BUTTON_2 feedback
+#define LED_WDG  GPIO_PIN_4      // PF4 - Watchdog state
+
+/* ---------------- Types ---------------- */
 typedef enum {
-    BUTTON_1,  /**< Only button 1 pressed */
-    BUTTON_2,  /**< Only button 2 pressed */
-    BOTH,      /**< Both buttons pressed */
-    NONE       /**< No buttons pressed */
+    BUTTON_1,
+    BUTTON_2,
+    NONE
 } State;
 
-/**
- * @brief Shared task context passed to scheduler tasks.
- *
- * Contains pointers to shared application state so tasks
- * can communicate without global variables.
- */
 typedef struct {
-    int32_t* button_value;  /**< Raw GPIO button value */
-    State*   button_state;  /**< Decoded logical button state */
-    uint8_t* led_state;     /**< LED output state */
+    int32_t* button_value;
+    State*   button_state;
+    uint8_t* led_state;
+
+    uint8_t  b1_count;           // BUTTON_1 press count
+    uint32_t first_press_time;   // start of 10s window
+    bool     wdg_armed;          // watchdog armed flag
+
+    uint32_t last_blink;         // for fast blink
+    bool     blink_state;        // for LED blink toggle
 } TaskContext;
 
-/* Task wrapper prototypes */
+/* ---------------- Prototypes ---------------- */
 void read_push_buttons_task(void* ctx);
 void publish_led_state_task(void* ctx);
+void watchdog_control_task(void* ctx);
 void hardware_task(void* ctx);
 
-/* Application logic prototypes */
-void publish_led_state(State* button_state, uint8_t* led_state);
 void read_push_buttons(int32_t* button_value, State* button_state);
-void hardware(int32_t* buttons, uint8_t* leds);
+void publish_led_state(State* button_state, uint8_t* led_state);
+void hardware(int32_t* buttons, uint8_t* leds, TaskContext* ctx);
 
-void task_0(void* ctx);
-
-/**
- * @brief Application entry point.
- *
- * Initializes hardware peripherals, configures GPIO,
- * creates tasks, and starts the scheduler.
- *
- * @return This function never returns.
- */
+/* ---------------- Main ---------------- */
 int main(void)
 {
-    /* Enable and wait for GPIO peripherals */
+    /* ---------------- Enable peripherals ---------------- */
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPION);
-    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPION));
+    while (!SysCtlPeripheralReady(SYSCTL_PERIPH_GPION));
 
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOF);
-    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOF));
+    while (!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOF));
 
     SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOJ);
-    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOJ));
+    while (!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOJ));
 
-    /* Configure LED output pins */
-    GPIOPinTypeGPIOOutput(GPIO_PORTN_BASE, GPIO_PIN_0 | GPIO_PIN_1);
-    GPIOPinTypeGPIOOutput(GPIO_PORTF_BASE, GPIO_PIN_4);
+    /* Watchdog */
+    SysCtlPeripheralEnable(SYSCTL_PERIPH_WDOG0);
+    while (!SysCtlPeripheralReady(SYSCTL_PERIPH_WDOG0));
 
-    /* Turn on LEDs briefly at startup */
-    GPIOPinWrite(GPIO_PORTN_BASE, GPIO_PIN_0, GPIO_PIN_0);
-    GPIOPinWrite(GPIO_PORTN_BASE, GPIO_PIN_1, GPIO_PIN_1);
+    WatchdogReloadSet(WATCHDOG0_BASE, SysCtlClockGet());
+    WatchdogEnable(WATCHDOG0_BASE);
 
-    /* Configure push buttons as inputs with pull-up resistors */
-    GPIOPinTypeGPIOInput(GPIO_PORTJ_BASE, GPIO_PIN_0 | GPIO_PIN_1);
+    /* ---------------- Configure GPIO ---------------- */
+    GPIOPinTypeGPIOOutput(GPIO_PORTN_BASE, LED_B1 | LED_B2);
+    GPIOPinTypeGPIOOutput(GPIO_PORTF_BASE, LED_WDG);
+
+    GPIOPinTypeGPIOInput(GPIO_PORTJ_BASE, BUTTON1_MASK | BUTTON2_MASK);
     GPIOPadConfigSet(GPIO_PORTJ_BASE,
-                     GPIO_PIN_0 | GPIO_PIN_1,
+                     BUTTON1_MASK | BUTTON2_MASK,
                      GPIO_STRENGTH_8MA,
                      GPIO_PIN_TYPE_STD_WPU);
 
-    /* Shared context values */
+    /* Startup LED pattern (reset indicator) */
+    GPIOPinWrite(GPIO_PORTN_BASE, LED_B1 | LED_B2, LED_B1 | LED_B2);
+    SysCtlDelay(SysCtlClockGet() / 6);
+    GPIOPinWrite(GPIO_PORTN_BASE, LED_B1 | LED_B2, 0);
+
+    /* ---------------- Shared context ---------------- */
     int32_t button_value = 0;
-    State   button_state = NONE;
-    uint8_t led_state    = 0;
+    State button_state = NONE;
+    uint8_t led_state = 0;
 
-    /* Populate task context */
-    TaskContext ctx = { &button_value, &button_state, &led_state };
+    TaskContext ctx = {
+        &button_value,
+        &button_state,
+        &led_state,
+        0,      // b1_count
+        0,      // first_press_time
+        false,  // wdg_armed
+        0,      // last_blink
+        false   // blink_state
+    };
 
-    /* Task definitions */
-    Task task0     = { task_0,                  10,  NON_CRITICAL, 0, NULL };
-    Task task1     = { read_push_buttons_task,  20,  CRITICAL,     0, &ctx };
-    Task task2     = { publish_led_state_task,  100, CRITICAL,     0, &ctx };
-    Task idle_task = { hardware_task,            10,  IDLE,        0, &ctx };
+    /* ---------------- Tasks ---------------- */
+    Task t_buttons = { read_push_buttons_task, 20,  CRITICAL, 0, &ctx };
+    Task t_leds    = { publish_led_state_task, 100, NON_CRITICAL, 0, &ctx };
+    Task t_wdg     = { watchdog_control_task, 10,  CRITICAL, 0, &ctx };
+    Task t_idle    = { hardware_task, 5, IDLE, 0, &ctx };
 
-    /* Task list */
-    Task* tasks[] = { &task0, &task1, &task2, &idle_task };
-    const size_t NUMBER_OF_TASKS = sizeof(tasks) / sizeof(tasks[0]);
+    Task* tasks[] = { &t_buttons, &t_leds, &t_wdg, &t_idle };
 
-    /* Initialize and start scheduler */
+    /* ---------------- Start scheduler ---------------- */
     Sinit();
-    Srun(tasks, NUMBER_OF_TASKS);
+    Srun(tasks, sizeof(tasks) / sizeof(tasks[0]));
 }
 
-/**
- * @brief Scheduler wrapper for button reading task.
- *
- * @param ctx Pointer to TaskContext structure.
- */
+/* ---------------- Task Wrappers ---------------- */
 void read_push_buttons_task(void* ctx)
 {
-    TaskContext* context = (TaskContext*)ctx;
-    read_push_buttons(context->button_value, context->button_state);
+    TaskContext* c = (TaskContext*)ctx;
+    read_push_buttons(c->button_value, c->button_state);
 }
 
-/**
- * @brief Scheduler wrapper for LED state publishing task.
- *
- * @param ctx Pointer to TaskContext structure.
- */
 void publish_led_state_task(void* ctx)
 {
-    TaskContext* context = (TaskContext*)ctx;
-    publish_led_state(context->button_state, context->led_state);
+    TaskContext* c = (TaskContext*)ctx;
+    publish_led_state(c->button_state, c->led_state);
 }
 
-/**
- * @brief Scheduler wrapper for hardware I/O task.
- *
- * @param ctx Pointer to TaskContext structure.
- */
-void hardware_task(void* ctx)
+void watchdog_control_task(void* ctx)
 {
-    TaskContext* context = (TaskContext*)ctx;
-    hardware(context->button_value, context->led_state);
-}
+    TaskContext* c = (TaskContext*)ctx;
+    uint32_t now = STICKS;
 
-/**
- * @brief Decode raw button input into a logical button state.
- *
- * @param button_value Pointer to raw GPIO button value.
- * @param button_state Pointer to decoded button state.
- */
-void read_push_buttons(int32_t* button_value, State* button_state)
-{
-    switch (*button_value) {
-        case BUTTON1_MASK:
-            *button_state = BUTTON_1;
-            break;
+    switch (*c->button_state) {
 
-        case BUTTON2_MASK:
-            *button_state = BUTTON_2;
-            break;
-
-        case (BUTTON1_MASK | BUTTON2_MASK):
-            *button_state = BOTH;
-            break;
-
-        default:
-            *button_state = NONE;
-            break;
-    }
-}
-
-/**
- * @brief Determine LED output behavior based on button state.
- *
- * Implements static state to support timed blinking when both
- * buttons are pressed.
- *
- * @param button_state Pointer to current button state.
- * @param led_state    Pointer to LED output value.
- */
-void publish_led_state(State* button_state, uint8_t* led_state)
-{
-    static uint32_t last_toggle_ms = 0;
-    static bool led_on = false;
-
-    uint32_t current_ms = STICKS; /* System tick in milliseconds */
-
-    switch (*button_state) {
         case BUTTON_1:
-            *led_state = 0x2;
+            /* BUTTON_1 press flashes PN0 */
+            GPIOPinWrite(GPIO_PORTN_BASE, LED_B1, LED_B1);
+            SysCtlDelay(SysCtlClockGet() / 60);
+            GPIOPinWrite(GPIO_PORTN_BASE, LED_B1, 0);
+
+            /* Start counting window if first press */
+            if (c->b1_count == 0) {
+                c->first_press_time = now;
+            }
+
+            /* Window timeout */
+            if ((now - c->first_press_time) > 10000) {
+                c->b1_count = 0;
+                c->first_press_time = now;
+            }
+
+            c->b1_count++;
+
+            /* Arm watchdog */
+            if (c->b1_count >= 6) {
+                c->wdg_armed = true;
+            }
             break;
 
         case BUTTON_2:
-            *led_state = 0x1;
+            /* BUTTON_2 cancels counting - flash PN1 */
+            GPIOPinWrite(GPIO_PORTN_BASE, LED_B2, LED_B2);
+            SysCtlDelay(SysCtlClockGet() / 30);
+            GPIOPinWrite(GPIO_PORTN_BASE, LED_B2, 0);
+
+            c->b1_count = 0;
+            c->first_press_time = 0;
+            c->wdg_armed = false;
             break;
 
-        case NONE:
-            *led_state = 0x0;
-            break;
-
-        case BOTH:
-            if (current_ms - last_toggle_ms >= 500) {
-                led_on = !led_on;
-                last_toggle_ms = current_ms;
-            }
-            *led_state = led_on ? 0xFF : 0x0;
+        default:
             break;
     }
 }
 
-/**
- * @brief Perform direct hardware I/O.
- *
- * Reads button GPIO inputs and writes LED GPIO outputs.
- * Intended to run as the idle task.
- *
- * @param buttons Pointer to raw button storage.
- * @param leds    Pointer to LED output value.
- */
-void hardware(int32_t* buttons, uint8_t* leds)
+void hardware_task(void* ctx)
 {
-    /* Read buttons (active-low) */
-    *buttons = GPIOPinRead(GPIO_PORTJ_BASE, GPIO_PIN_0 | GPIO_PIN_1);
-    *buttons = ~(*buttons) & (BUTTON1_MASK | BUTTON2_MASK);
-
-    /* Write LEDs */
-    GPIOPinWrite(GPIO_PORTN_BASE, GPIO_PIN_0 | GPIO_PIN_1, *leds);
-    GPIOPinWrite(GPIO_PORTF_BASE, GPIO_PIN_4, *leds);
+    TaskContext* c = (TaskContext*)ctx;
+    hardware(c->button_value, c->led_state, c);
 }
 
-/**
- * @brief Placeholder task with no functionality.
- *
- * @param _ctx Unused context pointer.
- */
-void task_0(void* _ctx)
+/* ---------------- Logic ---------------- */
+void read_push_buttons(int32_t* button_value, State* button_state)
 {
-    return;
+    static int32_t prev = 0;
+    int32_t curr = *button_value;
+    int32_t rising = curr & ~prev;
+
+    if (rising & BUTTON1_MASK) {
+        *button_state = BUTTON_1;
+    } else if (rising & BUTTON2_MASK) {
+        *button_state = BUTTON_2;
+    } else {
+        *button_state = NONE;
+    }
+
+    prev = curr;
+}
+
+void publish_led_state(State* button_state, uint8_t* led_state)
+{
+    switch (*button_state) {
+        case BUTTON_1:
+            *led_state = LED_B1;
+            break;
+        case BUTTON_2:
+            *led_state = LED_B2;
+            break;
+        default:
+            *led_state = 0;
+            break;
+    }
+}
+
+void hardware(int32_t* buttons, uint8_t* leds, TaskContext* ctx)
+{
+    /* Read buttons (active-low) */
+    *buttons = GPIOPinRead(GPIO_PORTJ_BASE, BUTTON1_MASK | BUTTON2_MASK);
+    *buttons = ~(*buttons) & (BUTTON1_MASK | BUTTON2_MASK);
+
+    /* Write LEDs for button feedback */
+    GPIOPinWrite(GPIO_PORTN_BASE, LED_B1 | LED_B2, *leds);
+
+    /* Watchdog state visualization */
+    if (ctx->wdg_armed) {
+        /* PF4 fast blink (100ms) while armed */
+        if (STICKS - ctx->last_blink >= 100) {
+            ctx->blink_state = !ctx->blink_state;
+            GPIOPinWrite(GPIO_PORTF_BASE, LED_WDG,
+                         ctx->blink_state ? LED_WDG : 0);
+            ctx->last_blink = STICKS;
+        }
+        /* Do NOT reload WDG → system will reset eventually */
+    } else {
+        /* Reset blink state and reload WDG */
+        GPIOPinWrite(GPIO_PORTF_BASE, LED_WDG, 0);
+        WatchdogReloadSet(WATCHDOG0_BASE, SysCtlClockGet());
+    }
 }
